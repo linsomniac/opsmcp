@@ -18,11 +18,12 @@ programs in a test container (Patroni 3.2 and 4.1 on etcd, PostgreSQL 16, MariaD
 10.11, HAProxy 2.8, sysstat, nftables, strace, apt), and the ZFS and Ganeti tools in
 test machines (ZFS 2.2, and a one-node Ganeti 3.0 cluster). The MegaRAID tool has read
 the reports of one real controller, a healthy one (MegaCli 8.07 on a PERC H730P); what
-it says of failed drives and degraded arrays rests on samples. Much else has only been
-exercised against stand-in commands: Icinga, Galera, MySQL, rpm/dnf, LVM, ipset,
-smartctl, IPMI, dmidecode, Pacemaker, chrony, perf across a whole host, and the tools
-that change systemd units, sessions, accounts, packages and volumes. It has not yet run
-in production.
+it says of failed drives and degraded arrays rests on samples. Holding packages has
+been run in test containers against apt (Ubuntu 24.04) and dnf versionlock (Rocky
+Linux 9, Fedora). Much else has only been exercised against stand-in commands: Icinga,
+Galera, MySQL, the rest of rpm/dnf, LVM, ipset, smartctl, IPMI, dmidecode, Pacemaker,
+chrony, perf across a whole host, and the tools that change systemd units, sessions,
+accounts, packages and volumes. It has not yet run in production.
 
 One connection can also reach a whole fleet of such hosts: see
 [Fleets](#fleets-one-connection-to-many-hosts).
@@ -763,6 +764,7 @@ The "resource" column is what a grant's part after the colon is matched against.
 | `tls_cert_check` | read | `tls.view` | file path, or host |
 | `package_query`, `package_updates` | read | `package.view` | |
 | `package_upgrade` | write | `package.modify` | package name |
+| `package_hold` | write | `package.hold` | package name |
 | `host_reboot` | write | `host.reboot` | |
 | `block_devices`, `disk_health` | read | `storage.view` | |
 | `disk_hogs` | read | `fs.view` | directory, with a trailing `/` |
@@ -855,6 +857,21 @@ own (`opsmcp-pkg-...`), so it is not cut off half way if it outlasts the call; t
 result then names the unit to follow. A grant such as `package.modify:nginx*` limits
 it to those packages; upgrading everything, or only refreshing the lists, needs the
 permission without a resource.
+
+**Holding a package (pinning it).** `package_hold` keeps packages at their installed
+version, or lifts that again: `apt-mark hold` and `unhold` on apt hosts, `dnf
+versionlock` on dnf hosts (which needs dnf's versionlock plugin; dnf 5 has it built
+in). A held package is left alone by `apt-get upgrade` and `dist-upgrade`, by `dnf
+upgrade`, and by `package_upgrade`: asked to upgrade a held package by name, apt
+refuses. Only a package that is installed can be held, and the result reports what the
+package manager says is held afterwards, not what the command claimed.
+`package_query` with `action=held` lists the held packages, or says whether one
+package is held; it needs only `package.view`. `package_updates` names them too.
+Holding and unholding take `package.hold`, a permission of its own that a grant can
+limit to some packages (`package.hold:nginx*`). It is deliberately not part of
+`package.modify`: whoever may upgrade a package is not thereby allowed to lift the
+hold that keeps it from being upgraded. This is not APT pinning by priority
+(`/etc/apt/preferences`), which opsmcp does not read or write.
 
 **Rebooting.** `host_reboot` only reboots (never powers off), one minute ahead by
 default so that it can be cancelled, and warns logged-in users. On a Pacemaker node it

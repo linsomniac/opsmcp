@@ -1,4 +1,5 @@
-//! Packages: what is installed, what is pending, and applying updates.
+//! Packages: what is installed, what is pending, applying updates, and holding a
+//! package at its installed version.
 //!
 //! Two families are supported: dpkg with apt (Debian, Ubuntu) and rpm with dnf, or yum
 //! where there is no dnf. Which one a host has is decided by the programs found on it.
@@ -17,7 +18,8 @@ use crate::policy::Access;
 use crate::sanitize::keep_head;
 use crate::timefmt::{human_duration, now_secs, rfc3339_utc};
 
-const QUERY_ACTIONS: [&str; 5] = ["info", "list", "files", "owner", "verify"];
+const QUERY_ACTIONS: [&str; 6] = ["info", "list", "files", "owner", "verify", "held"];
+const HOLD_ACTIONS: [&str; 2] = ["hold", "unhold"];
 
 /// Where package_updates reads its facts from. Tests point these at a temporary
 /// directory.
@@ -52,15 +54,18 @@ pub fn tools() -> Vec<Tool> {
              shows one package's version and status; list shows the installed packages \
              whose name matches a pattern such as 'nginx*'; files shows what a package \
              installed; owner shows which package a file belongs to; verify shows which of \
-             a package's files differ from what was installed.",
+             a package's files differ from what was installed; held shows the packages \
+             that are held back from upgrades (apt-mark hold on Debian and Ubuntu, dnf \
+             versionlock elsewhere; also called pinned or locked), or with a name whether \
+             that one is.",
             Access::Read,
             "package.view",
             vec![
                 Param::choice("action", "What to look up", &QUERY_ACTIONS).required(),
                 Param::str(
                     "name",
-                    "Package name (info, files, verify), or a pattern with * and ? for list \
-                     (default: every package)",
+                    "Package name (info, files, verify; held, to ask about one package), or a \
+                     pattern with * and ? for list (default: every package)",
                 )
                 .max_len(128),
                 Param::str("path", "For owner: the absolute path of a file").max_len(4096),
@@ -110,6 +115,29 @@ pub fn tools() -> Vec<Tool> {
                 ),
             ],
             package_upgrade,
+        ),
+        Tool::new(
+            "package_hold",
+            "Hold packages at their installed version, or lift that hold (also called \
+             pinning or locking a package). A held package is skipped by upgrades \
+             (package_upgrade, apt-get upgrade and dist-upgrade, dnf upgrade) until it is \
+             unheld. This uses apt-mark hold on Debian and Ubuntu, and dnf versionlock \
+             elsewhere, which needs dnf's versionlock plugin. Only a package that is \
+             installed can be held. The result says what is held afterwards; \
+             package_query with action=held shows it at any time.",
+            Access::Write,
+            "package.hold",
+            vec![
+                Param::choice(
+                    "action",
+                    "hold: keep the packages at their installed version; unhold: let \
+                     upgrades change them again",
+                    &HOLD_ACTIONS,
+                )
+                .required(),
+                Param::list("packages", "Names of the packages to hold or unhold").required(),
+            ],
+            package_hold,
         ),
     ]
 }
@@ -370,6 +398,9 @@ const DPKG_LIST_FORMAT: &str = "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}
 const DPKG_INSTALLED_FORMAT: &str = "-f=${Package}\\t${db:Status-Status}\\n";
 const RPM_LIST_FORMAT: &str = "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\n";
 const RPM_NAME_FORMAT: &str = "%{NAME}\\n";
+/// `binary:Package` carries the architecture where a package is installed for several.
+const DPKG_HOLD_FORMAT: &str =
+    "-f=${binary:Package}\\t${Version}\\t${db:Status-Want}\\t${db:Status-Status}\\n";
 
 /// The program and arguments for one lookup. `subject` (a checked name, pattern or
 /// path) always comes last, after `--`.
@@ -433,6 +464,20 @@ async fn package_query(ctx: Ctx, args: Args) -> ToolResult {
     let action = required(&args, "action")?.to_string();
     let name = args.str("name");
     let path = args.str("path");
+    if action == "held" {
+        if path.is_some() {
+            return Err(ToolError::Invalid(
+                "path is only used with action=owner".to_string(),
+            ));
+        }
+        if let Some(name) = name {
+            check_name(name, false)?;
+        }
+        let auth = ctx.authorize(None)?;
+        let family = family(&ctx)?;
+        let text = held_report(&ctx, family, name).await?;
+        return auth.ok(fit(&ctx, &text));
+    }
     let subject = match (action.as_str(), name, path) {
         ("owner", None, Some(path)) => {
             check_owner_path(path)?;
@@ -514,6 +559,349 @@ async fn package_query(ctx: Ctx, args: Args) -> ToolResult {
         _ => command_text(&out),
     };
     auth.done(fit(&ctx, &text), succeeded)
+}
+
+/// What is known about the hold on one package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    /// The package, as the package manager or the caller names it.
+    pub name: String,
+    /// The installed version (dpkg), or what the lock keeps the package at (dnf). Empty
+    /// where neither is known.
+    pub version: String,
+    pub held: bool,
+    pub installed: bool,
+}
+
+/// The rows of `dpkg-query -W` with `DPKG_HOLD_FORMAT`: one per package dpkg knows of.
+pub fn parse_dpkg_holds(listing: &str) -> Vec<Hold> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (name, version, want, status) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            Some(Hold {
+                name: name.to_string(),
+                version: version.to_string(),
+                held: want.trim() == "hold",
+                installed: status.trim() == "installed",
+            })
+        })
+        .collect()
+}
+
+/// One entry of dnf's versionlock list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lock {
+    /// The package, or the entry as written where the name cannot be told from it.
+    pub name: String,
+    /// The version the package is kept at. Empty where the name could not be told.
+    pub at: String,
+}
+
+/// The entries of `dnf versionlock list` (or yum's).
+///
+/// AIDEV-NOTE: three forms are in use. dnf 4 prints `NAME-EPOCH:VERSION-RELEASE.ARCH`
+/// and yum `EPOCH:NAME-VERSION-RELEASE.ARCH`, one entry a line; neither version nor
+/// release can contain a `-`, so the name is what is left of the last two. dnf 5 prints
+/// a block for each package: `Package name: NAME`, then one condition a line
+/// (`evr = 2:1.35-10.fc45`). A line starting with `!` is an exclusion (that version is
+/// never installed), which is not a hold. An entry written by hand may be any pattern:
+/// where the name cannot be told it is shown as it is, and holds no package by name.
+pub fn parse_versionlocks(listing: &str) -> Vec<Lock> {
+    // name, then what it is kept at: one part for dnf 4 and yum, the conditions for dnf 5
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    let mut in_block = false;
+    for line in listing.lines().map(str::trim) {
+        if line.is_empty() {
+            in_block = false;
+            continue;
+        }
+        if line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("Package name:") {
+            found.push((name.trim().to_string(), Vec::new()));
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if let Some((_, conditions)) = found.last_mut() {
+                conditions.push(line.to_string());
+            }
+            continue;
+        }
+        // yum: the epoch comes first
+        let (epoch, rest) = match line.split_once(':') {
+            Some((epoch, rest))
+                if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (Some(epoch), rest)
+            }
+            _ => (None, line),
+        };
+        let mut parts = rest.rsplitn(3, '-');
+        let split = match (parts.next(), parts.next(), parts.next()) {
+            (Some(release), Some(version), Some(name)) if !name.is_empty() => {
+                Some((name, version, release))
+            }
+            _ => None,
+        };
+        match (split, epoch) {
+            (Some((name, version, release)), Some(epoch)) => found.push((
+                name.to_string(),
+                vec![format!("{epoch}:{version}-{release}")],
+            )),
+            // dnf 4 always writes the epoch, in front of the version
+            (Some((name, version, release)), None) if version.contains(':') => {
+                found.push((name.to_string(), vec![format!("{version}-{release}")]))
+            }
+            _ => found.push((line.to_string(), Vec::new())),
+        }
+    }
+    found
+        .into_iter()
+        .map(|(name, kept_at)| {
+            let at = match kept_at.as_slice() {
+                [only] => only.strip_prefix("evr = ").unwrap_or(only).to_string(),
+                several => several.join(", "),
+            };
+            Lock { name, at }
+        })
+        .collect()
+}
+
+/// What dpkg knows about the named packages, or about every package if none is named.
+async fn dpkg_holds(ctx: &Ctx, names: &[String]) -> Result<Vec<Hold>, ToolError> {
+    let mut argv = strings(&["-W", DPKG_HOLD_FORMAT]);
+    if !names.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(names.iter().cloned());
+    }
+    let out = ctx.run(ctx.command("dpkg-query")?.args(argv)).await?;
+    // Exit status 1: a name dpkg has never heard of. That package is not held, which is
+    // an answer, and the others are listed all the same.
+    let answered = matches!(out.code, Some(0) | Some(1)) && !out.timed_out && !out.truncated;
+    if !answered {
+        return Err(ToolError::Failed(format!(
+            "dpkg-query could not say what is held: {}",
+            command_text(&out).trim_end()
+        )));
+    }
+    Ok(parse_dpkg_holds(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The arguments for `dnf versionlock VERB` on `packages`.
+///
+/// AIDEV-NOTE: `--disablerepo=*` keeps dnf to the packages that are installed. Without
+/// it dnf wants the repositories' data (it downloads them, or with -C fails where there
+/// is no cache yet), and `versionlock add` locks every available version of a package
+/// that is not installed. With it, nothing is fetched, a host with a broken repository
+/// can still be asked, and only the installed version can be locked.
+fn versionlock_argv(verb: &str, packages: &[String]) -> Vec<String> {
+    let mut argv = strings(&["-q", "--disablerepo=*", "versionlock", verb]);
+    if !packages.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(packages.iter().cloned());
+    }
+    argv
+}
+
+/// dnf's versionlock entries, or `None` where dnf has no versionlock command: there,
+/// nothing is held and nothing can be.
+///
+/// AIDEV-NOTE: run against the real thing on Rocky Linux 9 (dnf 4) and Fedora (dnf 5):
+/// both list their locks for any user, without a repository cache.
+async fn versionlocks(ctx: &Ctx) -> Result<Option<Vec<Lock>>, ToolError> {
+    let manager = dnf_name(ctx)?;
+    let argv = versionlock_argv("list", &[]);
+    let out = ctx.run(ctx.command(manager)?.args(argv)).await?;
+    if command_ok(&out) && !out.truncated {
+        return Ok(Some(parse_versionlocks(&String::from_utf8_lossy(
+            &out.stdout,
+        ))));
+    }
+    let said = command_text(&out);
+    // AIDEV-NOTE: dnf 4 says "No such command: versionlock" where the plugin is not
+    // installed (seen on Rocky Linux 9). dnf 5 has the command built in.
+    if said.contains("No such command") && !out.timed_out {
+        return Ok(None);
+    }
+    Err(ToolError::Failed(format!(
+        "{manager} versionlock list failed: {}",
+        said.trim_end()
+    )))
+}
+
+const NO_VERSIONLOCK: &str = "the versionlock plugin of dnf is not installed on this host \
+     (the package is python3-dnf-plugin-versionlock, or yum-plugin-versionlock for yum)";
+
+/// The names of `packages` that are installed, as the package manager prints them.
+async fn installed_among(
+    ctx: &Ctx,
+    family: Family,
+    packages: &[String],
+) -> Result<BTreeSet<String>, ToolError> {
+    let (program, mut argv) = match family {
+        Family::Apt => ("dpkg-query", strings(&["-W", DPKG_INSTALLED_FORMAT, "--"])),
+        Family::Rpm => ("rpm", strings(&["-q", "--qf", RPM_NAME_FORMAT, "--"])),
+    };
+    argv.extend(packages.iter().cloned());
+    let out = ctx.run(ctx.command(program)?.args(argv)).await?;
+    if out.timed_out {
+        return Err(ToolError::Failed(format!(
+            "{program} did not say in time whether the packages are installed; nothing was changed"
+        )));
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    Ok(match family {
+        Family::Apt => installed_names(&listing),
+        // rpm prints the name of each installed package, and a sentence for the others
+        Family::Rpm => listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.contains(' '))
+            .map(str::to_string)
+            .collect(),
+    })
+}
+
+/// Every held package, sorted by name; `version` is what it is held at. `None` on a
+/// dnf host without the versionlock plugin.
+async fn all_held(ctx: &Ctx, family: Family) -> Result<Option<Vec<Hold>>, ToolError> {
+    let mut held: Vec<Hold> = match family {
+        Family::Apt => dpkg_holds(ctx, &[])
+            .await?
+            .into_iter()
+            .filter(|hold| hold.held)
+            .collect(),
+        Family::Rpm => match versionlocks(ctx).await? {
+            None => return Ok(None),
+            Some(locks) => locks
+                .into_iter()
+                .map(|lock| Hold {
+                    name: lock.name,
+                    version: lock.at,
+                    held: true,
+                    // not asked: a lock says nothing about it
+                    installed: true,
+                })
+                .collect(),
+        },
+    };
+    held.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Some(held))
+}
+
+/// What is known about the hold on each of `names`, in that order. `None` on a dnf host
+/// without the versionlock plugin.
+async fn hold_states(
+    ctx: &Ctx,
+    family: Family,
+    names: &[String],
+) -> Result<Option<Vec<Hold>>, ToolError> {
+    match family {
+        Family::Apt => {
+            let rows = dpkg_holds(ctx, names).await?;
+            let states = names.iter().map(|name| {
+                // dpkg may answer with the architecture (`libc6:amd64`) where it was
+                // asked without, and the other way round
+                let mine: Vec<&Hold> = rows
+                    .iter()
+                    .filter(|row| bare_name(&row.name) == bare_name(name))
+                    .collect();
+                let version = mine
+                    .iter()
+                    .find(|row| row.installed)
+                    .or(mine.first())
+                    .map(|row| row.version.clone());
+                Hold {
+                    name: name.clone(),
+                    version: version.unwrap_or_default(),
+                    held: mine.iter().any(|row| row.held),
+                    installed: mine.iter().any(|row| row.installed),
+                }
+            });
+            Ok(Some(states.collect()))
+        }
+        Family::Rpm => {
+            let Some(locks) = versionlocks(ctx).await? else {
+                return Ok(None);
+            };
+            let installed = installed_among(ctx, family, names).await?;
+            let states = names.iter().map(|name| {
+                let kept_at: Vec<&str> = locks
+                    .iter()
+                    .filter(|lock| lock.name == *name)
+                    .map(|lock| lock.at.as_str())
+                    .collect();
+                Hold {
+                    name: name.clone(),
+                    version: kept_at.join(", "),
+                    held: !kept_at.is_empty(),
+                    installed: installed.contains(name),
+                }
+            });
+            Ok(Some(states.collect()))
+        }
+    }
+}
+
+/// One sentence on whether a package is held.
+fn held_sentence(hold: &Hold) -> String {
+    let name = &hold.name;
+    let version = &hold.version;
+    match (hold.held, hold.installed, version.is_empty()) {
+        (true, true, false) => {
+            format!("{name} is held at {version}: upgrades skip it until it is unheld.\n")
+        }
+        (true, true, true) => format!("{name} is held: upgrades skip it until it is unheld.\n"),
+        (true, false, _) => format!("{name} is held, and is not installed.\n"),
+        (false, true, false) => format!("{name} is not held (installed: {version}).\n"),
+        (false, true, true) => format!("{name} is not held.\n"),
+        (false, false, _) => format!("{name} is not held (it is not installed).\n"),
+    }
+}
+
+/// The answer to package_query's `held`: about one package, or the list of all.
+async fn held_report(ctx: &Ctx, family: Family, name: Option<&str>) -> Result<String, ToolError> {
+    if let Some(name) = name {
+        let asked = [name.to_string()];
+        return Ok(match hold_states(ctx, family, &asked).await? {
+            Some(states) => states.iter().map(held_sentence).collect(),
+            None => format!("{name} is not held: {NO_VERSIONLOCK}.\n"),
+        });
+    }
+    let Some(held) = all_held(ctx, family).await? else {
+        return Ok(format!("No package is held: {NO_VERSIONLOCK}.\n"));
+    };
+    if held.is_empty() {
+        return Ok("No package is held.\n".to_string());
+    }
+    let rows: Vec<Vec<String>> = held
+        .iter()
+        .map(|hold| {
+            let version = match (hold.installed, hold.version.is_empty()) {
+                (false, _) => "(not installed)",
+                (true, true) => "-",
+                (true, false) => hold.version.as_str(),
+            };
+            vec![hold.name.clone(), version.to_string()]
+        })
+        .collect();
+    let mut text = format_table(&["PACKAGE", "HELD AT"], &rows, &[false; 2]);
+    let plural = if rows.len() == 1 { "" } else { "s" };
+    text.push_str(&format!(
+        "[{} package{plural} held: upgrades skip a held package until it is unheld \
+         (package_hold)]\n",
+        rows.len()
+    ));
+    Ok(text)
 }
 
 /// What package_updates reads from files.
@@ -743,6 +1131,22 @@ async fn rpm_updates(ctx: &Ctx, auth: Authorized, security_only: bool) -> ToolRe
             return auth.failed(fit(ctx, &text));
         }
     };
+    match versionlocks(ctx).await {
+        Ok(Some(locks)) => {
+            let names: BTreeSet<&str> = locks.iter().map(|lock| lock.name.as_str()).collect();
+            if !names.is_empty() {
+                let held: Vec<&str> = names.into_iter().take(50).collect();
+                text.push_str(&format!("Held back: {}\n", held.join(", ")));
+            }
+        }
+        // no versionlock plugin: nothing is held
+        Ok(None) => {}
+        Err(ToolError::Failed(why)) => {
+            let why = why.lines().next().unwrap_or_default();
+            text.push_str(&format!("[held packages were not checked: {why}]\n"));
+        }
+        Err(other) => return Err(other),
+    }
     if let Ok(needs_restarting) = ctx.command("needs-restarting") {
         // exits 1 when a reboot is needed: the sentence it prints is the answer
         let out = ctx.run(needs_restarting.args(["-r"])).await?;
@@ -831,28 +1235,7 @@ fn bare_name(name: &str) -> &str {
 /// argument was authorized as ONE package; only an exact, installed name is certain to
 /// be read by apt as that one package.
 async fn check_installed(ctx: &Ctx, family: Family, packages: &[String]) -> Result<(), ToolError> {
-    let (program, mut argv) = match family {
-        Family::Apt => ("dpkg-query", strings(&["-W", DPKG_INSTALLED_FORMAT, "--"])),
-        Family::Rpm => ("rpm", strings(&["-q", "--qf", RPM_NAME_FORMAT, "--"])),
-    };
-    argv.extend(packages.iter().cloned());
-    let out = ctx.run(ctx.command(program)?.args(argv)).await?;
-    if out.timed_out {
-        return Err(ToolError::Failed(format!(
-            "{program} did not say in time whether the packages are installed; nothing was changed"
-        )));
-    }
-    let listing = String::from_utf8_lossy(&out.stdout);
-    let installed: BTreeSet<String> = match family {
-        Family::Apt => installed_names(&listing),
-        // rpm prints the name of each installed package, and a sentence for the others
-        Family::Rpm => listing
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.contains(' '))
-            .map(str::to_string)
-            .collect(),
-    };
+    let installed = installed_among(ctx, family, packages).await?;
     let missing: Vec<&str> = packages
         .iter()
         .map(String::as_str)
@@ -1205,6 +1588,143 @@ async fn package_upgrade(ctx: Ctx, args: Args) -> ToolResult {
     run_detached(&ctx, auth, job).await
 }
 
+async fn package_hold(ctx: Ctx, args: Args) -> ToolResult {
+    let action = required(&args, "action")?.to_string();
+    let hold = action == "hold";
+    let mut packages: Vec<String> = Vec::new();
+    for name in args.list("packages").unwrap_or_default() {
+        check_name(name, false)?;
+        if name.ends_with('-') {
+            return Err(ToolError::Invalid(format!(
+                "{name:?} is not a package name (it ends in -)"
+            )));
+        }
+        if !packages.iter().any(|known| known == name) {
+            packages.push(name.to_string());
+        }
+    }
+    if packages.is_empty() {
+        return Err(ToolError::Invalid(format!(
+            "nothing to do: name the packages to {action}"
+        )));
+    }
+
+    // AIDEV-NOTE: as in package_upgrade, every named package is judged, and audited, on
+    // its own, by its name without any `:architecture`, and ALL must pass before
+    // anything is looked up or run. The permission is package.hold, not package.modify:
+    // whoever may upgrade a package is not thereby allowed to lift the hold that keeps
+    // it from being upgraded.
+    let mut proof = None;
+    for name in &packages {
+        proof = Some(ctx.authorize(Some(bare_name(name)))?);
+    }
+    let Some(auth) = proof else {
+        return Err(ToolError::Internal(
+            "package_hold: nothing was authorized".to_string(),
+        ));
+    };
+
+    let family = family(&ctx)?;
+    let no_plugin = || ToolError::Failed(format!("{NO_VERSIONLOCK}; nothing was changed"));
+    let before = hold_states(&ctx, family, &packages)
+        .await?
+        .ok_or_else(no_plugin)?;
+    if hold {
+        let missing: Vec<&str> = before
+            .iter()
+            .filter(|state| !state.installed)
+            .map(|state| state.name.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(ToolError::Failed(format!(
+                "not installed: {}. package_hold only holds packages that are installed \
+                 (package_query lists them); nothing was changed",
+                missing.join(", ")
+            )));
+        }
+    }
+
+    // AIDEV-NOTE: only names the package manager itself has just reported (installed,
+    // for a hold; held, for lifting one) are passed on, after `--`. apt reads an
+    // argument that is not the exact name of a package as something else (see
+    // check_installed), and each name was authorized as ONE package.
+    let change: Vec<String> = before
+        .iter()
+        .filter(|state| state.held != hold)
+        .map(|state| state.name.clone())
+        .collect();
+    let mut said = String::new();
+    let mut ran = true;
+    let mut after = before.clone();
+    if !change.is_empty() {
+        let out = match family {
+            Family::Apt => {
+                let mut argv = vec![action.clone(), "--".to_string()];
+                argv.extend(change);
+                ctx.run(ctx.command("apt-mark")?.args(argv)).await?
+            }
+            Family::Rpm => {
+                let verb = if hold { "add" } else { "delete" };
+                let argv = versionlock_argv(verb, &change);
+                ctx.run(ctx.command(dnf_name(&ctx)?)?.args(argv)).await?
+            }
+        };
+        ran = command_ok(&out);
+        said = command_text(&out);
+        // AIDEV-NOTE: the exit status is not what decides. `dnf versionlock add` exits 0
+        // when it found nothing to lock. What is reported is what the package manager
+        // says is held once the command has run.
+        let unread = |error| match error {
+            ToolError::Failed(why) => ToolError::Failed(format!(
+                "{action} was run, but what is held now could not be read back: {why}"
+            )),
+            other => other,
+        };
+        after = hold_states(&ctx, family, &packages)
+            .await
+            .map_err(unread)?
+            .ok_or_else(no_plugin)?;
+    }
+
+    let mut lines = String::new();
+    for (was, now) in before.iter().zip(&after) {
+        let name = &now.name;
+        let at = if now.version.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", now.version)
+        };
+        lines.push_str(&match (hold, was.held, now.held) {
+            (true, true, true) => format!("{name}: was already held{at}\n"),
+            (true, false, true) => format!("{name}: held{at}\n"),
+            (true, _, false) => format!("{name}: NOT held\n"),
+            (false, true, false) => format!("{name}: no longer held\n"),
+            (false, false, false) => format!("{name}: was not held\n"),
+            (false, _, true) => format!("{name}: STILL held\n"),
+        });
+    }
+    let as_asked = after.iter().all(|state| state.held == hold);
+    if ran && as_asked {
+        if hold {
+            lines.push_str(
+                "Upgrades skip a held package until it is unheld (package_hold with \
+                 action=unhold).\n",
+            );
+        }
+        return auth.ok(fit(&ctx, &lines));
+    }
+    let mut text = said;
+    text.push_str(&lines);
+    text.push_str(if as_asked {
+        "The command FAILED, although the packages are as asked: see what it said above.\n"
+    } else if hold {
+        "FAILED: not every package is held.\n"
+    } else {
+        "FAILED: not every hold was lifted.\n"
+    });
+    auth.failed(fit(&ctx, &text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,6 +1952,8 @@ allow = ["package.modify:nginx*"]
 [roles.nossl]
 allow = ["package.modify"]
 deny = ["package.modify:openssl"]
+[roles.holder]
+allow = ["package.hold:nginx*"]
 [unix_users.adam]
 roles = ["admin"]
 [unix_users.rita]
@@ -1440,6 +1962,8 @@ roles = ["reader"]
 roles = ["web"]
 [unix_users.nora]
 roles = ["nossl"]
+[unix_users.holly]
+roles = ["holder"]
 "#;
 
     fn fixture(fake: &FakeBins) -> (Arc<Host>, MemorySink) {
@@ -1451,12 +1975,35 @@ roles = ["nossl"]
     }
 
     /// A stand-in dpkg-query. It knows nginx (and whatever else is asked about, except
-    /// names starting with `ghost` or `nosuch`).
+    /// names starting with `ghost` or `nosuch`). A package is on hold if its name is a
+    /// line of the file `held` beside the stand-in, which the stand-in apt-mark writes.
     const DPKG_QUERY: &str = r#"
+held() {
+  [ -f "${0%/*}/held" ] || return 1
+  while read -r line; do
+    [ "$line" = "$1" ] && return 0
+  done < "${0%/*}/held"
+  return 1
+}
 for last; do :; done
 case "$1" in
   -W)
     case "$2" in
+      *Status-Want*)
+        shift 2
+        if [ "$1" = -- ]; then shift; else set -- bash nginx nginx-common old-thing tar; fi
+        rc=0
+        for name; do
+          bare=${name%%:*}
+          if held "$bare"; then want=hold; else want=install; fi
+          case "$bare" in
+            ghost*|nosuch*) echo "dpkg-query: no packages found matching $name" >&2; rc=1 ;;
+            old-thing) printf '%s\t\t%s\tnot-installed\n' "$bare" "$want" ;;
+            nginx*) printf '%s\t1.24.0-2\t%s\tinstalled\n' "$bare" "$want" ;;
+            *) printf '%s\t1.35\t%s\tinstalled\n' "$bare" "$want" ;;
+          esac
+        done
+        exit $rc ;;
       *Summary*)
         if [ "$last" = nosuch ]; then
           echo "dpkg-query: no packages found matching nosuch" >&2; exit 1
@@ -1636,6 +2183,9 @@ esac"#,
             json!({"action": "owner", "name": "nginx"}),
             json!({"action": "info", "name": "nginx", "path": "/usr/sbin/nginx"}),
             json!({"action": "list", "name": "-x*"}),
+            json!({"action": "held", "name": "nginx*"}),
+            json!({"action": "held", "name": "-x"}),
+            json!({"action": "held", "path": "/usr/sbin/nginx"}),
         ] {
             let result = run(&host, "rita", "package_query", arguments.clone()).await;
             assert!(
@@ -1730,6 +2280,12 @@ esac
                 "adam",
                 "package_upgrade",
                 json!({"all": true, "dry_run": true}),
+            ),
+            ("rita", "package_query", json!({"action": "held"})),
+            (
+                "adam",
+                "package_hold",
+                json!({"action": "hold", "packages": ["nginx"]}),
             ),
         ] {
             match run(&host, user, tool, arguments).await {
@@ -1926,7 +2482,7 @@ esac
 
     #[tokio::test]
     async fn updates_asks_dnf_from_its_cache() {
-        let dnf = "printf 'nginx.x86_64  1:1.20.1-16.el9  appstream\\nbash.x86_64  5.1.8-10.el9  baseos\\n'; exit 100";
+        let dnf = "case \"$*\" in *versionlock*) exit 0 ;; esac; printf 'nginx.x86_64  1:1.20.1-16.el9  appstream\\nbash.x86_64  5.1.8-10.el9  baseos\\n'; exit 100";
         let fake = FakeBins::new()
             .add_script("rpm", RPM)
             .add_script("dnf", dnf)
@@ -1942,7 +2498,10 @@ esac
         assert!(text.contains("Reboot is required"), "{text}");
         assert_eq!(
             fake.calls("dnf"),
-            vec![strings(&["-q", "-C", "check-update", "--security"])]
+            vec![
+                strings(&["-q", "-C", "check-update", "--security"]),
+                lock_argv(&["list"]),
+            ]
         );
         assert_eq!(fake.calls("needs-restarting"), vec![strings(&["-r"])]);
 
@@ -1953,7 +2512,7 @@ esac
         assert!(text.contains("No updates are pending"), "{text}");
         assert_eq!(
             fake.calls("yum"),
-            vec![strings(&["-q", "-C", "check-update"])]
+            vec![strings(&["-q", "-C", "check-update"]), lock_argv(&["list"])]
         );
         let fake = FakeBins::new()
             .add_script("rpm", RPM)
@@ -2427,5 +2986,519 @@ esac
         let result = run(&host, "adam", "package_upgrade", arguments).await;
         assert!(matches!(result, Err(ToolError::Failed(_))), "{result:?}");
         assert_eq!(fake.calls("dnf").len(), 3);
+    }
+
+    // ---- holds: apt-mark hold on dpkg hosts, dnf versionlock on rpm hosts ----
+
+    const HOLD_FORMAT: &str =
+        "-f=${binary:Package}\\t${Version}\\t${db:Status-Want}\\t${db:Status-Status}\\n";
+
+    #[test]
+    fn parse_dpkg_holds_reads_which_packages_dpkg_was_told_to_hold() {
+        // as printed by dpkg-query on Ubuntu 24.04; tar was removed again after the hold
+        let listing = "bash\t5.2.21-2ubuntu4\tinstall\tinstalled\n\
+                       libc6:amd64\t2.39-0ubuntu8.12\thold\tinstalled\n\
+                       tar\t\thold\tnot-installed\n\
+                       old-thing\t0.9\tdeinstall\tconfig-files\n\
+                       not a row\n";
+        let hold = |name: &str, version: &str, held, installed| Hold {
+            name: name.to_string(),
+            version: version.to_string(),
+            held,
+            installed,
+        };
+        assert_eq!(
+            parse_dpkg_holds(listing),
+            vec![
+                hold("bash", "5.2.21-2ubuntu4", false, true),
+                hold("libc6:amd64", "2.39-0ubuntu8.12", true, true),
+                hold("tar", "", true, false),
+                hold("old-thing", "0.9", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_versionlocks_reads_what_dnf_and_yum_print() {
+        let lock = |name: &str, at: &str| Lock {
+            name: name.to_string(),
+            at: at.to_string(),
+        };
+        // dnf 4, as printed on Rocky Linux 9, with entries someone wrote by hand
+        let dnf4 = "tar-2:1.34-13.el9_8.*\n\
+                    nginx-2:1.20.1-32.el9_9.2.rocky.0.1.*\n\
+                    389-ds-base-0:2.4.5-9.el9.*\n\
+                    \n\
+                    # a comment\n\
+                    !bash-0:5.1.8-9.el9.*\n\
+                    tar-ext*\n\
+                    kernel-core-5.14*\n";
+        assert_eq!(
+            parse_versionlocks(dnf4),
+            vec![
+                lock("tar", "2:1.34-13.el9_8.*"),
+                lock("nginx", "2:1.20.1-32.el9_9.2.rocky.0.1.*"),
+                lock("389-ds-base", "0:2.4.5-9.el9.*"),
+                // not what dnf writes itself: shown as it is, the name is anyone's guess
+                lock("tar-ext*", ""),
+                lock("kernel-core-5.14*", ""),
+            ]
+        );
+        // yum puts the epoch first
+        assert_eq!(
+            parse_versionlocks("0:sed-4.2.2-7.el7.*\n"),
+            vec![lock("sed", "0:4.2.2-7.el7.*")]
+        );
+        // dnf 5, as printed on Fedora
+        let dnf5 = "# Added by 'versionlock add' command on 2026-12-09 01:03:34\n\
+                    Package name: tar\n\
+                    evr = 2:1.35-10.fc45\n\
+                    \n\
+                    # Added by 'versionlock add' command on 2026-12-09 01:03:34\n\
+                    Package name: sed\n\
+                    evr = 4.10-2.fc45\n\
+                    arch = x86_64\n";
+        assert_eq!(
+            parse_versionlocks(dnf5),
+            vec![
+                lock("tar", "2:1.35-10.fc45"),
+                lock("sed", "evr = 4.10-2.fc45, arch = x86_64"),
+            ]
+        );
+        assert_eq!(parse_versionlocks(""), Vec::new());
+    }
+
+    /// A stand-in apt-mark: `hold` and `unhold` keep the file `held` that the stand-in
+    /// dpkg-query answers from, so a test sees what a real host would say afterwards.
+    const APT_MARK: &str = r#"
+file="${0%/*}/held"
+verb=$1
+shift
+[ "$1" = -- ] && shift
+case "$verb" in
+  hold|unhold)
+    for name; do
+      name=${name%%:*}
+      keep=''
+      if [ -f "$file" ]; then
+        while read -r line; do
+          [ "$line" = "$name" ] || keep="$keep$line
+"
+        done < "$file"
+      fi
+      if [ "$verb" = hold ]; then
+        keep="$keep$name
+"
+        echo "$name set on hold."
+      else
+        echo "Canceled hold on $name."
+      fi
+      printf '%s' "$keep" > "$file"
+    done ;;
+  *) echo "E: Invalid operation $verb" >&2; exit 100 ;;
+esac
+"#;
+
+    fn hold_host() -> FakeBins {
+        apt_family().add_script("apt-mark", APT_MARK)
+    }
+
+    /// Puts packages on hold the way the stand-in apt-mark would have.
+    fn hold_already(fake: &FakeBins, names: &[&str]) {
+        let beside = path_of(fake, "dpkg-query");
+        let file = std::path::Path::new(&beside).with_file_name("held");
+        std::fs::write(
+            file,
+            names.iter().map(|n| format!("{n}\n")).collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_held_lists_every_held_package() {
+        let fake = hold_host();
+        let (host, audit) = fixture(&fake);
+        let text = ok_text(run(&host, "rita", "package_query", json!({"action": "held"})).await);
+        assert_eq!(text, "No package is held.\n");
+        assert_eq!(
+            fake.calls("dpkg-query"),
+            vec![strings(&["-W", HOLD_FORMAT])]
+        );
+        assert_eq!(audit.records()[0]["permission"], "package.view");
+
+        // old-thing was removed after it was put on hold: dpkg still remembers the hold
+        hold_already(&fake, &["nginx", "old-thing"]);
+        let text = ok_text(run(&host, "rita", "package_query", json!({"action": "held"})).await);
+        assert!(text.starts_with("PACKAGE "), "{text}");
+        assert!(text.contains("nginx      1.24.0-2"), "{text}");
+        assert!(text.contains("old-thing  (not installed)"), "{text}");
+        assert!(!text.contains("tar"), "{text}");
+        assert!(text.contains("[2 packages held"), "{text}");
+        // reading what is held never asks apt-mark for anything
+        assert_eq!(fake.calls("apt-mark"), Calls::new());
+    }
+
+    #[tokio::test]
+    async fn query_held_says_whether_one_package_is_held() {
+        let fake = hold_host();
+        let (host, _audit) = fixture(&fake);
+        hold_already(&fake, &["nginx", "old-thing"]);
+        for (name, said) in [
+            (
+                "nginx",
+                "nginx is held at 1.24.0-2: upgrades skip it until it is unheld.\n",
+            ),
+            ("tar", "tar is not held (installed: 1.35).\n"),
+            ("old-thing", "old-thing is held, and is not installed.\n"),
+            ("nosuch", "nosuch is not held (it is not installed).\n"),
+            (
+                "nginx:amd64",
+                "nginx:amd64 is held at 1.24.0-2: upgrades skip it until it is unheld.\n",
+            ),
+        ] {
+            let arguments = json!({"action": "held", "name": name});
+            let text = ok_text(run(&host, "rita", "package_query", arguments).await);
+            assert_eq!(text, said);
+        }
+        assert_eq!(
+            fake.calls("dpkg-query")[0],
+            strings(&["-W", HOLD_FORMAT, "--", "nginx"])
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_puts_packages_on_hold_and_reads_back_what_is_held() {
+        let fake = hold_host();
+        let (host, audit) = fixture(&fake);
+        hold_already(&fake, &["tar"]);
+        let arguments = json!({"action": "hold", "packages": ["nginx", "tar", "nginx"]});
+        let text = ok_text(run(&host, "adam", "package_hold", arguments).await);
+        assert!(text.contains("nginx: held at 1.24.0-2\n"), "{text}");
+        assert!(text.contains("tar: was already held at 1.35\n"), "{text}");
+        assert!(text.contains("until it is unheld"), "{text}");
+        // only what was not held yet is passed on, each name once
+        assert_eq!(
+            fake.calls("apt-mark"),
+            vec![strings(&["hold", "--", "nginx"])]
+        );
+        // asked before, and again afterwards
+        let asked = strings(&["-W", HOLD_FORMAT, "--", "nginx", "tar"]);
+        assert_eq!(fake.calls("dpkg-query"), vec![asked.clone(), asked]);
+        let records = audit.records();
+        assert_eq!(records.len(), 2);
+        for (record, name) in records.iter().zip(["nginx", "tar"]) {
+            assert_eq!(record["permission"], "package.hold");
+            assert_eq!(record["access"], "write");
+            assert_eq!(record["resource"], name);
+            assert_eq!(record["decision"], "allow");
+        }
+        let held = json!({"action": "held", "name": "nginx"});
+        let text = ok_text(run(&host, "rita", "package_query", held).await);
+        assert!(text.starts_with("nginx is held at 1.24.0-2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unhold_lifts_a_hold_and_leaves_alone_what_was_not_held() {
+        let fake = hold_host();
+        let (host, _audit) = fixture(&fake);
+        hold_already(&fake, &["nginx", "old-thing"]);
+        // old-thing is no longer installed: its hold can be lifted all the same
+        let arguments = json!({"action": "unhold", "packages": ["nginx", "tar", "old-thing"]});
+        let text = ok_text(run(&host, "adam", "package_hold", arguments).await);
+        assert!(text.contains("nginx: no longer held\n"), "{text}");
+        assert!(text.contains("tar: was not held\n"), "{text}");
+        assert!(text.contains("old-thing: no longer held\n"), "{text}");
+        assert_eq!(
+            fake.calls("apt-mark"),
+            vec![strings(&["unhold", "--", "nginx", "old-thing"])]
+        );
+        // nothing left to lift: nothing is run, and that is not a failure
+        let arguments = json!({"action": "unhold", "packages": ["nginx", "nosuch"]});
+        let text = ok_text(run(&host, "adam", "package_hold", arguments).await);
+        assert!(text.contains("nginx: was not held\n"), "{text}");
+        assert!(text.contains("nosuch: was not held\n"), "{text}");
+        assert_eq!(fake.calls("apt-mark").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hold_needs_package_hold_for_every_package_before_anything_runs() {
+        let fake = hold_host();
+        let (host, audit) = fixture(&fake);
+        // holly holds package.hold:nginx* only
+        let arguments = json!({"action": "hold", "packages": ["nginx", "openssl"]});
+        match run(&host, "holly", "package_hold", arguments).await {
+            Err(ToolError::Denied(message)) => assert!(message.contains("openssl"), "{message}"),
+            other => panic!("expected a denial, got {other:?}"),
+        }
+        let records = audit.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            (&records[0]["resource"], &records[0]["decision"]),
+            (&json!("nginx"), &json!("allow"))
+        );
+        assert_eq!(
+            (&records[1]["resource"], &records[1]["decision"]),
+            (&json!("openssl"), &json!("deny"))
+        );
+        // AIDEV-NOTE: being allowed to upgrade a package (wendy, nora) is not being
+        // allowed to lift its hold: that is why package.hold is a permission of its own.
+        for (user, action) in [
+            ("wendy", "unhold"),
+            ("nora", "unhold"),
+            ("wendy", "hold"),
+            ("rita", "hold"),
+        ] {
+            let arguments = json!({"action": action, "packages": ["nginx"]});
+            let result = run(&host, user, "package_hold", arguments).await;
+            assert!(
+                matches!(result, Err(ToolError::Denied(_))),
+                "{user}: {result:?}"
+            );
+        }
+        for name in ["dpkg-query", "apt-mark"] {
+            assert_eq!(fake.calls(name), Calls::new(), "{name}");
+        }
+        // a package is judged by its name without the architecture, and goes to
+        // apt-mark as it was written
+        let arguments = json!({"action": "hold", "packages": ["nginx:amd64"]});
+        let text = ok_text(run(&host, "holly", "package_hold", arguments).await);
+        assert!(text.contains("nginx:amd64: held at 1.24.0-2\n"), "{text}");
+        assert_eq!(audit.records().last().unwrap()["resource"], "nginx");
+        assert_eq!(
+            fake.calls("apt-mark"),
+            vec![strings(&["hold", "--", "nginx:amd64"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn hold_refuses_unusable_arguments_before_anything_else() {
+        let fake = hold_host();
+        let (host, audit) = fixture(&fake);
+        for arguments in [
+            json!({}),
+            json!({"action": "hold"}),
+            json!({"packages": ["nginx"]}),
+            json!({"action": "hold", "packages": []}),
+            json!({"action": "pin", "packages": ["nginx"]}),
+            json!({"action": "hold", "packages": ["--help"]}),
+            json!({"action": "hold", "packages": ["nginx*"]}),
+            json!({"action": "unhold", "packages": ["nginx", "openssl=1.0"]}),
+            json!({"action": "hold", "packages": ["nginx-"]}),
+            json!({"action": "hold", "packages": ["nginx/jammy"]}),
+        ] {
+            let result = run(&host, "adam", "package_hold", arguments.clone()).await;
+            assert!(
+                matches!(result, Err(ToolError::Invalid(_))),
+                "{arguments}: {result:?}"
+            );
+        }
+        for name in ["dpkg-query", "apt-mark"] {
+            assert_eq!(fake.calls(name), Calls::new(), "{name}");
+        }
+        assert_eq!(audit.records().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_an_installed_package_can_be_put_on_hold() {
+        let fake = hold_host();
+        let (host, _audit) = fixture(&fake);
+        let arguments = json!({"action": "hold", "packages": ["nginx", "ghost1", "old-thing"]});
+        match run(&host, "adam", "package_hold", arguments).await {
+            Err(ToolError::Failed(message)) => {
+                assert!(
+                    message.contains("not installed: ghost1, old-thing"),
+                    "{message}"
+                );
+                assert!(message.contains("nothing was changed"), "{message}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert_eq!(fake.calls("apt-mark"), Calls::new());
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_did_not_take_is_reported_as_failed() {
+        // as when the server does not run as root
+        let refused = "echo 'E: Executing dpkg failed. Are you root?' >&2; exit 100";
+        let fake = apt_family().add_script("apt-mark", refused);
+        let (host, _audit) = fixture(&fake);
+        let arguments = json!({"action": "hold", "packages": ["nginx"]});
+        let output = run(&host, "adam", "package_hold", arguments).await.unwrap();
+        assert!(output.is_error(), "{output:?}");
+        assert!(output.text().contains("Are you root?"), "{output:?}");
+        assert!(output.text().contains("nginx: NOT held\n"), "{output:?}");
+
+        // and a hold that could not be lifted
+        hold_already(&fake, &["nginx"]);
+        let arguments = json!({"action": "unhold", "packages": ["nginx"]});
+        let output = run(&host, "adam", "package_hold", arguments).await.unwrap();
+        assert!(output.is_error(), "{output:?}");
+        assert!(output.text().contains("nginx: STILL held\n"), "{output:?}");
+    }
+
+    /// A stand-in dnf with the versionlock plugin: its locks are the lines of the file
+    /// `locks` beside it, in the form dnf 4 writes.
+    const DNF_LOCKS: &str = r#"
+file="${0%/*}/locks"
+case "$*" in
+  *"versionlock list")
+    if [ -f "$file" ]; then
+      while read -r line; do echo "$line"; done < "$file"
+    fi ;;
+  *"versionlock add -- "*|*"versionlock delete -- "*)
+    verb=$4
+    shift 5
+    for name; do
+      keep=''
+      if [ -f "$file" ]; then
+        while read -r line; do
+          case "$line" in
+            "$name"-[0-9]*) ;;
+            *) keep="$keep$line
+" ;;
+          esac
+        done < "$file"
+      fi
+      if [ "$verb" = add ]; then
+        keep="$keep$name-1:1.20.1-14.el9.*
+"
+        echo "Adding versionlock on: $name-1:1.20.1-14.el9.*"
+      else
+        echo "Deleting versionlock for: $name-1:1.20.1-14.el9.*"
+      fi
+      printf '%s' "$keep" > "$file"
+    done ;;
+  *check-update*) ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#;
+
+    fn lock_argv(rest: &[&str]) -> Vec<String> {
+        let mut argv = strings(&["-q", "--disablerepo=*", "versionlock"]);
+        argv.extend(strings(rest));
+        argv
+    }
+
+    #[tokio::test]
+    async fn hold_uses_versionlock_on_a_dnf_host() {
+        let fake = FakeBins::new()
+            .add_script("rpm", RPM)
+            .add_script("dnf", DNF_LOCKS);
+        let (host, audit) = fixture(&fake);
+        let arguments = json!({"action": "hold", "packages": ["nginx"]});
+        let text = ok_text(run(&host, "holly", "package_hold", arguments).await);
+        assert!(
+            text.contains("nginx: held at 1:1.20.1-14.el9.*\n"),
+            "{text}"
+        );
+        assert_eq!(audit.records()[0]["resource"], "nginx");
+        // asked before, and again afterwards
+        let asked = strings(&["-q", "--qf", "%{NAME}\\n", "--", "nginx"]);
+        assert_eq!(fake.calls("rpm"), vec![asked.clone(), asked]);
+        assert_eq!(
+            fake.calls("dnf"),
+            vec![
+                lock_argv(&["list"]),
+                lock_argv(&["add", "--", "nginx"]),
+                lock_argv(&["list"]),
+            ]
+        );
+
+        let text = ok_text(run(&host, "rita", "package_query", json!({"action": "held"})).await);
+        assert!(text.contains("nginx    1:1.20.1-14.el9.*"), "{text}");
+        assert!(text.contains("[1 package held"), "{text}");
+        let one = json!({"action": "held", "name": "nginx"});
+        let text = ok_text(run(&host, "rita", "package_query", one).await);
+        assert!(
+            text.starts_with("nginx is held at 1:1.20.1-14.el9.*"),
+            "{text}"
+        );
+        let other = json!({"action": "held", "name": "ghost-pkg"});
+        let text = ok_text(run(&host, "rita", "package_query", other).await);
+        assert_eq!(text, "ghost-pkg is not held (it is not installed).\n");
+
+        let arguments = json!({"action": "unhold", "packages": ["nginx", "bash"]});
+        let text = ok_text(run(&host, "adam", "package_hold", arguments).await);
+        assert!(text.contains("nginx: no longer held\n"), "{text}");
+        assert!(text.contains("bash: was not held\n"), "{text}");
+        assert!(
+            fake.calls("dnf")
+                .contains(&lock_argv(&["delete", "--", "nginx"]))
+        );
+        let text = ok_text(run(&host, "rita", "package_query", json!({"action": "held"})).await);
+        assert_eq!(text, "No package is held.\n");
+
+        // only what is installed can be held
+        let arguments = json!({"action": "hold", "packages": ["ghost-pkg"]});
+        let result = run(&host, "adam", "package_hold", arguments).await;
+        assert!(matches!(result, Err(ToolError::Failed(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn dnf_saying_nothing_went_wrong_is_not_taken_as_a_hold() {
+        // AIDEV-NOTE: `dnf versionlock add` exits 0 when it found nothing to lock. What
+        // counts is what the lock list says afterwards.
+        let fake = FakeBins::new().add_script("rpm", RPM).add_script(
+            "dnf",
+            "case \"$*\" in *add*) echo 'No package found for: nginx' ;; esac",
+        );
+        let (host, _audit) = fixture(&fake);
+        let arguments = json!({"action": "hold", "packages": ["nginx"]});
+        let output = run(&host, "adam", "package_hold", arguments).await.unwrap();
+        assert!(output.is_error(), "{output:?}");
+        assert!(output.text().contains("No package found"), "{output:?}");
+        assert!(output.text().contains("nginx: NOT held\n"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dnf_without_the_versionlock_plugin_holds_nothing() {
+        let dnf = "echo 'No such command: versionlock. Please use /usr/bin/dnf --help' >&2; exit 1";
+        let fake = FakeBins::new()
+            .add_script("rpm", RPM)
+            .add_script("dnf", dnf);
+        let (host, _audit) = fixture(&fake);
+        // nothing can be held here, and that is the answer to the question
+        let text = ok_text(run(&host, "rita", "package_query", json!({"action": "held"})).await);
+        assert!(text.starts_with("No package is held"), "{text}");
+        assert!(text.contains("versionlock"), "{text}");
+        let one = json!({"action": "held", "name": "nginx"});
+        let text = ok_text(run(&host, "rita", "package_query", one).await);
+        assert!(text.starts_with("nginx is not held"), "{text}");
+        // holding is not possible: say what is missing
+        let arguments = json!({"action": "hold", "packages": ["nginx"]});
+        match run(&host, "adam", "package_hold", arguments).await {
+            Err(ToolError::Failed(message)) => {
+                assert!(message.contains("versionlock plugin"), "{message}");
+                assert!(message.contains("nothing was changed"), "{message}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(
+            fake.calls("dnf")
+                .iter()
+                .all(|argv| argv.ends_with(&["list".to_string()])),
+            "{:?}",
+            fake.calls("dnf")
+        );
+    }
+
+    #[tokio::test]
+    async fn updates_on_a_dnf_host_name_the_held_packages() {
+        let fake = FakeBins::new()
+            .add_script("rpm", RPM)
+            .add_script("dnf", DNF_LOCKS);
+        let (host, _audit) = fixture(&fake);
+        let facts = Facts::new();
+        let text = ok_text(updates(&host, "rita", &facts, json!({})).await);
+        assert!(!text.contains("Held back"), "{text}");
+        let beside = path_of(&fake, "dnf");
+        let file = std::path::Path::new(&beside).with_file_name("locks");
+        std::fs::write(
+            file,
+            "nginx-1:1.20.1-14.el9.*\nnginx-1:1.20.1-13.el9.*\ntar-2:1.34-7.el9.*\n",
+        )
+        .unwrap();
+        let text = ok_text(updates(&host, "rita", &facts, json!({})).await);
+        assert!(text.contains("Held back: nginx, tar\n"), "{text}");
     }
 }
